@@ -1,0 +1,1039 @@
+{
+  "name": "AI Lead Intake + Qualification Agent",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {
+          "labelIds": [
+            "LEADS"
+          ],
+          "readStatus": "unread"
+        }
+      },
+      "id": "gmail-trigger",
+      "name": "Gmail Trigger - LEADS",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        208,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook - Lead Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        208,
+        512
+      ],
+      "webhookId": "lead-intake-v2"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const data = item.json;\n  let lead = {};\n  \n  // Gmail trigger: has payload.headers structure\n  if (data.payload && data.payload.headers) {\n    lead.source = 'gmail';\n    lead.received_at = new Date(parseInt(data.internalDate)).toISOString();\n    const headers = data.payload.headers;\n    const getHeader = (name) => headers.find(h => h.name.toLowerCase() === name.toLowerCase())?.value || '';\n    const fromHeader = getHeader('From');\n    const emailMatch = fromHeader.match(/<([^>]+)>/) || fromHeader.match(/([^\\s<]+@[^\\s>]+)/);\n    lead.email = emailMatch ? emailMatch[1].toLowerCase().trim() : '';\n    const nameMatch = fromHeader.match(/^([^<]+)</);\n    lead.name = nameMatch ? nameMatch[1].trim().replace(/\\\"/g, '') : '';\n    lead.subject = getHeader('Subject');\n    let rawMessage = '';\n    if (data.payload.body && data.payload.body.data) {\n      rawMessage = Buffer.from(data.payload.body.data, 'base64').toString('utf-8');\n    } else if (data.payload.parts) {\n      const textPart = data.payload.parts.find(p => p.mimeType === 'text/plain');\n      if (textPart && textPart.body && textPart.body.data) {\n        rawMessage = Buffer.from(textPart.body.data, 'base64').toString('utf-8');\n      }\n    }\n    lead.raw_message = rawMessage;\n    lead.company = '';\n    lead.role = '';\n  } else {\n    // Webhook: data is nested in body property\n    const webhookData = data.body || data;\n    lead.source = webhookData.source || 'webhook';\n    lead.received_at = new Date().toISOString();\n    lead.name = (webhookData.name || '').trim();\n    lead.email = (webhookData.email || '').toLowerCase().trim();\n    lead.company = (webhookData.company || '').trim();\n    lead.role = (webhookData.role || '').trim();\n    lead.raw_message = (webhookData.message || '').trim();\n    lead.subject = webhookData.subject || '';\n  }\n  \n  let cleanMessage = lead.raw_message;\n  const patterns = [/\\r?\\n\\s*From:.*$/is, /\\r?\\nOn\\s+.*wrote:.*$/is, /\\r?\\n--\\s*\\r?\\n.*$/is, /\\r?\\nSent from my\\s+.*$/is, /\\r?\\nBest,?\\s*\\r?\\n.*$/is, /\\r?\\nRegards,?\\s*\\r?\\n.*$/is];\n  for (const p of patterns) cleanMessage = cleanMessage.replace(p, '');\n  cleanMessage = cleanMessage.trim().substring(0, 2500);\n  \n  lead.message_clean = cleanMessage;\n  lead.message_length = cleanMessage.length;\n  \n  const idString = lead.email.toLowerCase() + '_' + lead.received_at;\n  lead.lead_id = Buffer.from(idString).toString('base64').replace(/[^a-zA-Z0-9]/g, '').substring(0, 40);\n  \n  results.push({ json: lead });\n}\n\nreturn results;"
+      },
+      "id": "code-normalize",
+      "name": "Code - Normalize Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        464,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.message_length }}",
+              "rightValue": 20,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "if-too-short",
+      "name": "IF - Message Too Short",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        672,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'gpt-4o-mini', temperature: 0.2, max_tokens: 400, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You qualify leads for [Your Company Name] AI consulting. SCORING: +25 clear business problem, +20 urgency (ASAP/deadline), +15 decision-maker (owner/founder/CEO/CTO), +15 budget mentioned, +10 company 11+ employees, -20 student/curiosity, -30 spam. ROUTES: hot (score>=70 OR urgency=high+decision_maker=yes), warm (40-69), cold (<40), manual_review (unclear). Return ONLY JSON: {\"primary_intent\":\"consulting|training|other|unclear\",\"use_case_summary\":\"max 150 chars\",\"industry\":\"string\",\"urgency\":\"high|medium|low|unclear\",\"budget_range\":\"enterprise|midmarket|small|unknown\",\"decision_maker\":\"yes|no|unclear\",\"company_size\":\"1-10|11-50|51-200|201+|unknown\",\"qualification_questions\":[\"q1\",\"q2\",\"q3\"],\"lead_score\":0-100,\"recommended_route\":\"hot|warm|cold|manual_review\",\"reasoning\":[\"r1\",\"r2\"]}' }, { role: 'user', content: 'Name: ' + $json.name + '\\nEmail: ' + $json.email + '\\nCompany: ' + $json.company + '\\nRole: ' + $json.role + '\\n\\nMessage:\\n' + $json.message_clean + '\\n\\nQualify this lead.' } ] }) }}",
+        "options": {}
+      },
+      "id": "openai-http",
+      "name": "OpenAI - Qualify Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        912,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Code - Normalize Lead').item.json;\nconst response = $input.first().json;\n\nlet parsed = {};\ntry {\n  const content = response.choices[0].message.content;\n  parsed = JSON.parse(content);\n} catch(e) {\n  parsed = { primary_intent: 'unclear', use_case_summary: 'Parse error', industry: 'unknown', urgency: 'unclear', budget_range: 'unknown', decision_maker: 'unclear', company_size: 'unknown', qualification_questions: ['What is your business challenge?', 'What is your timeline?', 'What is your budget?'], lead_score: 0, recommended_route: 'manual_review', reasoning: ['JSON parse failed'] };\n}\n\nif (parsed.urgency === 'high' && parsed.decision_maker === 'yes' && parsed.recommended_route !== 'hot') {\n  parsed.recommended_route = 'hot';\n  parsed.reasoning = parsed.reasoning || [];\n  parsed.reasoning.push('OVERRIDE: high urgency + decision maker');\n}\n\nreturn [{ json: { ...lead, ...parsed } }];"
+      },
+      "id": "code-parse",
+      "name": "Code - Parse OpenAI",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.recommended_route }}",
+                    "rightValue": "hot",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "HOT"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.recommended_route }}",
+                    "rightValue": "warm",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "WARM"
+            },
+            {
+              "conditions": {
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.recommended_route }}",
+                    "rightValue": "cold",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "COLD"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "switch-route",
+      "name": "Switch - Route Lead",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1312,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "=Re: Your AI Consulting Inquiry",
+        "message": "=Hi {{ $json.name.split(' ')[0] || 'there' }},\n\nThank you for reaching out to [Your Company Name]!\n\nBased on your inquiry about {{ $json.use_case_summary || 'AI solutions' }}, I believe we can help.\n\nI'd love to schedule a quick discovery call:\nhttps://calendly.com/your-calendar-link\n\nQuick questions:\n1. {{ $json.qualification_questions[0] || 'What is your timeline?' }}\n2. {{ $json.qualification_questions[1] || 'What is your budget range?' }}\n\nLooking forward to connecting!\n\nBest,\nYour Name\n[Your Company Name]",
+        "options": {}
+      },
+      "id": "gmail-hot",
+      "name": "Gmail - Hot Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1568,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "=Re: Your AI Inquiry",
+        "message": "=Hi {{ $json.name.split(' ')[0] || 'there' }},\n\nThank you for your interest in [Your Company Name]!\n\nTo better understand your needs, could you help with a few questions?\n\n1. {{ $json.qualification_questions[0] || 'What specific challenge are you trying to solve?' }}\n2. {{ $json.qualification_questions[1] || 'What is your timeline?' }}\n3. {{ $json.qualification_questions[2] || 'What is your budget range?' }}\n\nFree resource: https://your-domain.com/resources\n\nBest,\nYour Name\n[Your Company Name]",
+        "options": {}
+      },
+      "id": "gmail-warm",
+      "name": "Gmail - Warm Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1568,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "=Re: Your Inquiry",
+        "message": "=Hi {{ $json.name.split(' ')[0] || 'there' }},\n\nThank you for reaching out!\n\nOur consulting services may not be the best fit right now, but here are some free resources:\n- https://your-domain.com/resources/ai-fundamentals\n- https://your-domain.com/resources/use-cases\n\nFeel free to reach out if your needs change.\n\nBest,\nYour Name\n[Your Company Name]",
+        "options": {}
+      },
+      "id": "gmail-cold",
+      "name": "Gmail - Cold Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1568,
+        656
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Code - Normalize Lead').item.json.email }}",
+        "subject": "=Re: Your Message Received",
+        "message": "=Hi {{ ($('Code - Normalize Lead').item.json.name || '').split(' ')[0] || 'there' }},\n\nThank you for contacting [Your Company Name]!\n\nI've received your message and will review it shortly.\n\nBest,\nYour Name\n[Your Company Name]",
+        "options": {}
+      },
+      "id": "gmail-review",
+      "name": "Gmail - Review Acknowledge",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1568,
+        864
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1PaIiFaIMTfLsUaMnaqdobKL_4BiDWpIQ17CdoShy2q8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $('Code - Parse OpenAI').item.json.lead_id }}",
+            "received_at": "={{ $('Code - Parse OpenAI').item.json.received_at }}",
+            "source": "={{ $('Code - Parse OpenAI').item.json.source }}",
+            "name": "={{ $('Code - Parse OpenAI').item.json.name }}",
+            "email": "={{ $('Code - Parse OpenAI').item.json.email }}",
+            "company": "={{ $('Code - Parse OpenAI').item.json.company }}",
+            "role": "={{ $('Code - Parse OpenAI').item.json.role }}",
+            "industry": "={{ $('Code - Parse OpenAI').item.json.industry }}",
+            "intent": "={{ $('Code - Parse OpenAI').item.json.primary_intent }}",
+            "use_case_summary": "={{ $('Code - Parse OpenAI').item.json.use_case_summary }}",
+            "urgency": "={{ $('Code - Parse OpenAI').item.json.urgency }}",
+            "budget_range": "={{ $('Code - Parse OpenAI').item.json.budget_range }}",
+            "decision_maker": "={{ $('Code - Parse OpenAI').item.json.decision_maker }}",
+            "company_size": "={{ $('Code - Parse OpenAI').item.json.company_size }}",
+            "lead_score": "={{ $('Code - Parse OpenAI').item.json.lead_score }}",
+            "route": "={{ $('Code - Parse OpenAI').item.json.recommended_route }}",
+            "questions_needed_json": "={{ JSON.stringify($('Code - Parse OpenAI').item.json.qualification_questions) }}",
+            "raw_message_truncated": "={{ $('Code - Parse OpenAI').item.json.message_clean }}",
+            "status": "=hot-contacted",
+            "last_contacted_at": "={{ new Date().toISOString() }}",
+            "clickup_task_id": ""
+          },
+          "schema": [
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "type": "string"
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "type": "string"
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "type": "string"
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "type": "string"
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "type": "string"
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "type": "string"
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "type": "string"
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "type": "string"
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "type": "string"
+            },
+            {
+              "id": "use_case_summary",
+              "displayName": "use_case_summary",
+              "type": "string"
+            },
+            {
+              "id": "urgency",
+              "displayName": "urgency",
+              "type": "string"
+            },
+            {
+              "id": "budget_range",
+              "displayName": "budget_range",
+              "type": "string"
+            },
+            {
+              "id": "decision_maker",
+              "displayName": "decision_maker",
+              "type": "string"
+            },
+            {
+              "id": "company_size",
+              "displayName": "company_size",
+              "type": "string"
+            },
+            {
+              "id": "lead_score",
+              "displayName": "lead_score",
+              "type": "string"
+            },
+            {
+              "id": "route",
+              "displayName": "route",
+              "type": "string"
+            },
+            {
+              "id": "questions_needed_json",
+              "displayName": "questions_needed_json",
+              "type": "string"
+            },
+            {
+              "id": "raw_message_truncated",
+              "displayName": "raw_message_truncated",
+              "type": "string"
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string"
+            },
+            {
+              "id": "last_contacted_at",
+              "displayName": "last_contacted_at",
+              "type": "string"
+            },
+            {
+              "id": "clickup_task_id",
+              "displayName": "clickup_task_id",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-hot",
+      "name": "Sheets - Log Hot",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1760,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1PaIiFaIMTfLsUaMnaqdobKL_4BiDWpIQ17CdoShy2q8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $('Code - Parse OpenAI').item.json.lead_id }}",
+            "received_at": "={{ $('Code - Parse OpenAI').item.json.received_at }}",
+            "source": "={{ $('Code - Parse OpenAI').item.json.source }}",
+            "name": "={{ $('Code - Parse OpenAI').item.json.name }}",
+            "email": "={{ $('Code - Parse OpenAI').item.json.email }}",
+            "company": "={{ $('Code - Parse OpenAI').item.json.company }}",
+            "role": "={{ $('Code - Parse OpenAI').item.json.role }}",
+            "industry": "={{ $('Code - Parse OpenAI').item.json.industry }}",
+            "intent": "={{ $('Code - Parse OpenAI').item.json.primary_intent }}",
+            "use_case_summary": "={{ $('Code - Parse OpenAI').item.json.use_case_summary }}",
+            "urgency": "={{ $('Code - Parse OpenAI').item.json.urgency }}",
+            "budget_range": "={{ $('Code - Parse OpenAI').item.json.budget_range }}",
+            "decision_maker": "={{ $('Code - Parse OpenAI').item.json.decision_maker }}",
+            "company_size": "={{ $('Code - Parse OpenAI').item.json.company_size }}",
+            "lead_score": "={{ $('Code - Parse OpenAI').item.json.lead_score }}",
+            "route": "={{ $('Code - Parse OpenAI').item.json.recommended_route }}",
+            "questions_needed_json": "={{ JSON.stringify($('Code - Parse OpenAI').item.json.qualification_questions) }}",
+            "raw_message_truncated": "={{ $('Code - Parse OpenAI').item.json.message_clean }}",
+            "status": "=warm-contacted",
+            "last_contacted_at": "={{ new Date().toISOString() }}",
+            "clickup_task_id": ""
+          },
+          "schema": [
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "type": "string"
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "type": "string"
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "type": "string"
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "type": "string"
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "type": "string"
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "type": "string"
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "type": "string"
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "type": "string"
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "type": "string"
+            },
+            {
+              "id": "use_case_summary",
+              "displayName": "use_case_summary",
+              "type": "string"
+            },
+            {
+              "id": "urgency",
+              "displayName": "urgency",
+              "type": "string"
+            },
+            {
+              "id": "budget_range",
+              "displayName": "budget_range",
+              "type": "string"
+            },
+            {
+              "id": "decision_maker",
+              "displayName": "decision_maker",
+              "type": "string"
+            },
+            {
+              "id": "company_size",
+              "displayName": "company_size",
+              "type": "string"
+            },
+            {
+              "id": "lead_score",
+              "displayName": "lead_score",
+              "type": "string"
+            },
+            {
+              "id": "route",
+              "displayName": "route",
+              "type": "string"
+            },
+            {
+              "id": "questions_needed_json",
+              "displayName": "questions_needed_json",
+              "type": "string"
+            },
+            {
+              "id": "raw_message_truncated",
+              "displayName": "raw_message_truncated",
+              "type": "string"
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string"
+            },
+            {
+              "id": "last_contacted_at",
+              "displayName": "last_contacted_at",
+              "type": "string"
+            },
+            {
+              "id": "clickup_task_id",
+              "displayName": "clickup_task_id",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-warm",
+      "name": "Sheets - Log Warm",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1760,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1PaIiFaIMTfLsUaMnaqdobKL_4BiDWpIQ17CdoShy2q8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $('Code - Parse OpenAI').item.json.lead_id }}",
+            "received_at": "={{ $('Code - Parse OpenAI').item.json.received_at }}",
+            "source": "={{ $('Code - Parse OpenAI').item.json.source }}",
+            "name": "={{ $('Code - Parse OpenAI').item.json.name }}",
+            "email": "={{ $('Code - Parse OpenAI').item.json.email }}",
+            "company": "={{ $('Code - Parse OpenAI').item.json.company }}",
+            "role": "={{ $('Code - Parse OpenAI').item.json.role }}",
+            "industry": "={{ $('Code - Parse OpenAI').item.json.industry }}",
+            "intent": "={{ $('Code - Parse OpenAI').item.json.primary_intent }}",
+            "use_case_summary": "={{ $('Code - Parse OpenAI').item.json.use_case_summary }}",
+            "urgency": "={{ $('Code - Parse OpenAI').item.json.urgency }}",
+            "budget_range": "={{ $('Code - Parse OpenAI').item.json.budget_range }}",
+            "decision_maker": "={{ $('Code - Parse OpenAI').item.json.decision_maker }}",
+            "company_size": "={{ $('Code - Parse OpenAI').item.json.company_size }}",
+            "lead_score": "={{ $('Code - Parse OpenAI').item.json.lead_score }}",
+            "route": "={{ $('Code - Parse OpenAI').item.json.recommended_route }}",
+            "questions_needed_json": "={{ JSON.stringify($('Code - Parse OpenAI').item.json.qualification_questions) }}",
+            "raw_message_truncated": "={{ $('Code - Parse OpenAI').item.json.message_clean }}",
+            "status": "=cold-closed",
+            "last_contacted_at": "={{ new Date().toISOString() }}",
+            "clickup_task_id": ""
+          },
+          "schema": [
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "type": "string"
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "type": "string"
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "type": "string"
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "type": "string"
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "type": "string"
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "type": "string"
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "type": "string"
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "type": "string"
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "type": "string"
+            },
+            {
+              "id": "use_case_summary",
+              "displayName": "use_case_summary",
+              "type": "string"
+            },
+            {
+              "id": "urgency",
+              "displayName": "urgency",
+              "type": "string"
+            },
+            {
+              "id": "budget_range",
+              "displayName": "budget_range",
+              "type": "string"
+            },
+            {
+              "id": "decision_maker",
+              "displayName": "decision_maker",
+              "type": "string"
+            },
+            {
+              "id": "company_size",
+              "displayName": "company_size",
+              "type": "string"
+            },
+            {
+              "id": "lead_score",
+              "displayName": "lead_score",
+              "type": "string"
+            },
+            {
+              "id": "route",
+              "displayName": "route",
+              "type": "string"
+            },
+            {
+              "id": "questions_needed_json",
+              "displayName": "questions_needed_json",
+              "type": "string"
+            },
+            {
+              "id": "raw_message_truncated",
+              "displayName": "raw_message_truncated",
+              "type": "string"
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string"
+            },
+            {
+              "id": "last_contacted_at",
+              "displayName": "last_contacted_at",
+              "type": "string"
+            },
+            {
+              "id": "clickup_task_id",
+              "displayName": "clickup_task_id",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-cold",
+      "name": "Sheets - Log Cold",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1760,
+        656
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1PaIiFaIMTfLsUaMnaqdobKL_4BiDWpIQ17CdoShy2q8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "lead_id": "={{ $('Code - Normalize Lead').item.json.lead_id }}",
+            "received_at": "={{ $('Code - Normalize Lead').item.json.received_at }}",
+            "source": "={{ $('Code - Normalize Lead').item.json.source }}",
+            "name": "={{ $('Code - Normalize Lead').item.json.name }}",
+            "email": "={{ $('Code - Normalize Lead').item.json.email }}",
+            "company": "={{ $('Code - Normalize Lead').item.json.company }}",
+            "role": "={{ $('Code - Normalize Lead').item.json.role }}",
+            "industry": "=unknown",
+            "intent": "=unclear",
+            "use_case_summary": "=Needs review",
+            "urgency": "=unclear",
+            "budget_range": "=unknown",
+            "decision_maker": "=unclear",
+            "company_size": "=unknown",
+            "lead_score": "=0",
+            "route": "=manual_review",
+            "questions_needed_json": "=[]",
+            "raw_message_truncated": "={{ $('Code - Normalize Lead').item.json.message_clean }}",
+            "status": "=needs-review",
+            "last_contacted_at": "={{ new Date().toISOString() }}",
+            "clickup_task_id": ""
+          },
+          "schema": [
+            {
+              "id": "lead_id",
+              "displayName": "lead_id",
+              "type": "string"
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "type": "string"
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "type": "string"
+            },
+            {
+              "id": "name",
+              "displayName": "name",
+              "type": "string"
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "type": "string"
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "type": "string"
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "type": "string"
+            },
+            {
+              "id": "industry",
+              "displayName": "industry",
+              "type": "string"
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "type": "string"
+            },
+            {
+              "id": "use_case_summary",
+              "displayName": "use_case_summary",
+              "type": "string"
+            },
+            {
+              "id": "urgency",
+              "displayName": "urgency",
+              "type": "string"
+            },
+            {
+              "id": "budget_range",
+              "displayName": "budget_range",
+              "type": "string"
+            },
+            {
+              "id": "decision_maker",
+              "displayName": "decision_maker",
+              "type": "string"
+            },
+            {
+              "id": "company_size",
+              "displayName": "company_size",
+              "type": "string"
+            },
+            {
+              "id": "lead_score",
+              "displayName": "lead_score",
+              "type": "string"
+            },
+            {
+              "id": "route",
+              "displayName": "route",
+              "type": "string"
+            },
+            {
+              "id": "questions_needed_json",
+              "displayName": "questions_needed_json",
+              "type": "string"
+            },
+            {
+              "id": "raw_message_truncated",
+              "displayName": "raw_message_truncated",
+              "type": "string"
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "type": "string"
+            },
+            {
+              "id": "last_contacted_at",
+              "displayName": "last_contacted_at",
+              "type": "string"
+            },
+            {
+              "id": "clickup_task_id",
+              "displayName": "clickup_task_id",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "sheets-review",
+      "name": "Sheets - Log Review",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1760,
+        864
+      ]
+    }
+  ],
+  "connections": {
+    "Gmail Trigger - LEADS": {
+      "main": [
+        [
+          {
+            "node": "Code - Normalize Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Lead Intake": {
+      "main": [
+        [
+          {
+            "node": "Code - Normalize Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Normalize Lead": {
+      "main": [
+        [
+          {
+            "node": "IF - Message Too Short",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF - Message Too Short": {
+      "main": [
+        [
+          {
+            "node": "OpenAI - Qualify Lead",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Review Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI - Qualify Lead": {
+      "main": [
+        [
+          {
+            "node": "Code - Parse OpenAI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code - Parse OpenAI": {
+      "main": [
+        [
+          {
+            "node": "Switch - Route Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch - Route Lead": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Hot Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Warm Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Cold Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gmail - Review Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Hot Reply": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Log Hot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Warm Reply": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Log Warm",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Cold Reply": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Log Cold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Review Acknowledge": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Log Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "pinData": {}
+}
